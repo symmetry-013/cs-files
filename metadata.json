@@ -1,0 +1,6 @@
+{
+  "name": "CS Files: แฟ้มคดีปริศนา",
+  "description": "เกมบอร์ดสืบสวนสอบสวนมัลติเพลเยอร์เรียลไทม์ภาษาไทย (Deception: Murder in Hong Kong) พร้อมระบบบอท AI 8 บุคลิกและการยึดควบคุมอัตโนมัติ",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

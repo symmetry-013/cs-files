@@ -1,0 +1,303 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: "Chakra Petch", sans-serif;
+    --font-sans: "IBM Plex Sans Thai", sans-serif;
+    --font-mono: "IBM Plex Mono", monospace;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    height: 100dvh;
+    font-family: var(--font-sans);
+    background-color: #0b0e14;
+    color: #e6ebf5;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Clear Visual Separation: Blue Weapon Cards vs Red Evidence Cards */
+.card-weapon-blue {
+  background: linear-gradient(155deg, rgba(12, 34, 64, 0.94), rgba(10, 22, 42, 0.96));
+  border-color: rgba(56, 189, 248, 0.5);
+  border-left-width: 3px;
+  border-left-color: #38bdf8;
+}
+
+.card-weapon-blue:hover {
+  border-color: rgba(125, 211, 252, 0.85);
+}
+
+.card-evidence-red {
+  background: linear-gradient(155deg, rgba(64, 14, 28, 0.94), rgba(38, 10, 20, 0.96));
+  border-color: rgba(251, 113, 133, 0.5);
+  border-left-width: 3px;
+  border-left-color: #fb7185;
+}
+
+.card-evidence-red:hover {
+  border-color: rgba(253, 164, 175, 0.85);
+}
+
+/* Subtle custom dark scrollbar for dossier panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 20, 30, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+@keyframes bulletDrop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(1.15);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-bullet-drop {
+  will-change: transform, opacity;
+  animation: bulletDrop 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Forensic Full-Screen Verdict Slam ("ใช่! / ไม่ใช่!") */
+@keyframes verdictStamp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(1.32);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-verdict-stamp {
+  will-change: transform, opacity;
+  animation: verdictStamp 300ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Sniper Aiming Slow Sway (Witness Hunt Tension — 60fps GPU transform) */
+@keyframes sniperSway {
+  0% {
+    transform: translate3d(-26px, -14px, 0) rotate(-1.5deg);
+  }
+  25% {
+    transform: translate3d(22px, -8px, 0) rotate(1.2deg);
+  }
+  50% {
+    transform: translate3d(16px, 18px, 0) rotate(0.5deg);
+  }
+  75% {
+    transform: translate3d(-20px, 12px, 0) rotate(-1deg);
+  }
+  100% {
+    transform: translate3d(-26px, -14px, 0) rotate(-1.5deg);
+  }
+}
+
+.animate-sniper-sway {
+  will-change: transform;
+  animation: sniperSway 5.5s ease-in-out infinite;
+}
+
+/* Sniper Lock-On Snap */
+@keyframes sniperLock {
+  0% {
+    opacity: 0.4;
+    transform: translate3d(0, 0, 0) scale(1.55) rotate(20deg);
+  }
+  60% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(0.95) rotate(0deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+  }
+}
+
+.animate-sniper-lock {
+  will-change: transform, opacity;
+  animation: sniperLock 320ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Violent Gunshot Screen Shake */
+@keyframes screenShake {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  10% {
+    transform: translate3d(-12px, -8px, 0);
+  }
+  20% {
+    transform: translate3d(12px, 9px, 0);
+  }
+  30% {
+    transform: translate3d(-10px, 6px, 0);
+  }
+  40% {
+    transform: translate3d(9px, -7px, 0);
+  }
+  55% {
+    transform: translate3d(-5px, 4px, 0);
+  }
+  70% {
+    transform: translate3d(4px, -3px, 0);
+  }
+}
+
+.animate-screen-shake {
+  will-change: transform;
+  animation: screenShake 440ms ease-out;
+}
+
+/* Alternating Red / Blue Police Siren Flash (GPU opacity layers) */
+@keyframes sirenRedBlue {
+  0%,
+  100% {
+    opacity: 0.6;
+    background: radial-gradient(
+      circle at 25% 40%,
+      rgba(220, 38, 38, 0.48),
+      transparent 60%
+    );
+  }
+  50% {
+    opacity: 0.68;
+    background: radial-gradient(
+      circle at 75% 40%,
+      rgba(37, 99, 235, 0.52),
+      transparent 60%
+    );
+  }
+}
+
+.animate-siren-flash {
+  will-change: opacity;
+  animation: sirenRedBlue 420ms steps(2, end) infinite;
+}
+
+@keyframes tensionBlink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.animate-tension-blink {
+  will-change: opacity;
+  animation: tensionBlink 1.1s ease-in-out infinite;
+}
+
+/* Courtroom Steel Prison Bars Slam (Missed / Timed-out Witness Shot) */
+@keyframes prisonBarsDrop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -100%, 0);
+  }
+  70% {
+    opacity: 1;
+    transform: translate3d(0, 2%, 0);
+  }
+  85% {
+    transform: translate3d(0, -1%, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-prison-bars {
+  will-change: transform, opacity;
+  animation: prisonBarsDrop 440ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Turn-by-Turn Speaker Spotlight Reveal */
+@keyframes spotlightReveal {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-spotlight-reveal {
+  will-change: transform, opacity;
+  animation: spotlightReveal 280ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Mobile Bottom Sheet Slide-Up (60fps GPU) */
+@keyframes sheetUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 24px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-sheet-up {
+  will-change: transform, opacity;
+  animation: sheetUp 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-bullet-drop,
+  .animate-verdict-stamp,
+  .animate-sniper-sway,
+  .animate-sniper-lock,
+  .animate-screen-shake,
+  .animate-siren-flash,
+  .animate-tension-blink,
+  .animate-prison-bars,
+  .animate-spotlight-reveal,
+  .animate-sheet-up {
+    animation: none;
+  }
+}
