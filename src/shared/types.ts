@@ -52,6 +52,7 @@ export interface PostGameReaction {
   token: string;
   nickname: string;
   role: RoleType;
+  personalityLabel?: string;
   text: string;
 }
 
@@ -240,6 +241,7 @@ export interface GameOverSummary {
     personalityLabel?: string;
   }>;
   postGameReactions: PostGameReaction[];
+  postGameReactionsStatus?: 'loading' | 'ready' | 'error';
 }
 
 export interface ClientGameState {

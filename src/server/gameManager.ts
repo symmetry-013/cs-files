@@ -41,6 +41,7 @@ import {
   pickAiForensicReplace,
   pickAiMurdererCards,
   pickAiWitnessTarget,
+  pickBestDeductionSolve,
   pickBestForensicBulletByKeywords,
   pickBestForensicReplaceByKeywords,
 } from './aiEngine.ts';
@@ -1433,19 +1434,31 @@ export class GameManager {
     room.analysisQueue = queue;
     room.currentSpeakerIndex = 0;
 
-    // Rate-limit protection: select 3 to 5 AI bots per round for full LLM speech
+    // Rate-limit protection: select active AI bots per round, while guaranteeing
+    // every badge-holding Investigator/Witness bot gets a turn in the final round (Round 3)
     const eligibleBots = room.players.filter(
       (p) => p.isBotControlled && p.role !== 'forensic'
     );
+    const mustIncludeTokens =
+      room.round >= room.maxRounds
+        ? eligibleBots
+            .filter(
+              (b) =>
+                b.hasBadge &&
+                (b.role === 'investigator' || b.role === 'witness')
+            )
+            .map((b) => b.token)
+        : [];
     const botSpeakCount = Math.min(
       eligibleBots.length,
-      Math.floor(Math.random() * 3) + 3
+      Math.max(mustIncludeTokens.length, Math.floor(Math.random() * 3) + 3)
     );
-    room.roundSpeakingBotTokens = new Set(
-      shuffle(eligibleBots)
-        .slice(0, botSpeakCount)
-        .map((b) => b.token)
-    );
+    const selectedTokens = new Set<string>(mustIncludeTokens);
+    for (const b of shuffle(eligibleBots)) {
+      if (selectedTokens.size >= botSpeakCount) break;
+      selectedTokens.add(b.token);
+    }
+    room.roundSpeakingBotTokens = selectedTokens;
 
     const perPlayerSec = this.getEffectiveAnalysisSec(room);
     this.pushMessage(room, {
@@ -1755,6 +1768,7 @@ export class GameManager {
       tiles: room.activeTiles,
       players: compactPlayers,
       recentChat: room.chat,
+      solveAttempts: room.solveAttempts,
       secretInfo: {
         murdererName: murderer?.nickname,
         solutionMeans: room.solutionMeans?.name,
@@ -1772,7 +1786,11 @@ export class GameManager {
       return false;
     }
 
-    if (decision.error && !decision.chatMessage) {
+    const canBotSolve =
+      bot.hasBadge && (bot.role === 'investigator' || bot.role === 'witness');
+    const isFinalRound = room.round >= room.maxRounds;
+
+    if (decision.error && !decision.chatMessage && !(canBotSolve && isFinalRound)) {
       const alreadyNotified = room.chat
         .slice(-5)
         .some((m) => m.kind === 'ai_error');
@@ -1801,36 +1819,161 @@ export class GameManager {
       this.broadcast(room);
     }
 
-    // Optional AI Solve Attempt (if confident in Round 2/3)
-    if (decision.wantToSolve && bot.hasBadge) {
-      const suspect = room.players.find(
-        (p) =>
-          p.nickname === decision.wantToSolve?.suspectNickname &&
-          p.role !== 'forensic' &&
-          p.token !== bot.token
+    // Resolve AI Solve Attempt (Round 2 confident OR Round 3 mandatory last-chance)
+    if (canBotSolve && room.round >= 2) {
+      const normalizeLabel = (s: string) =>
+        s
+          .trim()
+          .replace(/^["'“”‘’(\[]+|["'“”‘’)\]]+$/g, '')
+          .replace(/^(คุณ|พี่|น้อง|นาย|นางสาว)\s*/i, '')
+          .replace(/\s*\(.*?\)\s*/g, '')
+          .replace(/\s+/g, '')
+          .toLowerCase();
+
+      const findByFuzzyName = <T,>(
+        items: T[],
+        getName: (item: T) => string,
+        rawQuery: string | undefined
+      ): T | undefined => {
+        if (!rawQuery?.trim()) return undefined;
+        const q = normalizeLabel(rawQuery);
+        if (!q) return undefined;
+        return (
+          items.find((it) => normalizeLabel(getName(it)) === q) ??
+          items.find((it) => {
+            const target = normalizeLabel(getName(it));
+            return target.includes(q) || q.includes(target);
+          })
+        );
+      };
+
+      const alreadyTried = (sToken: string, mId: string, eId: string) =>
+        room.solveAttempts.some(
+          (a) =>
+            a.suspectToken === sToken &&
+            a.meansCard.id === mId &&
+            a.evidenceCard.id === eId
+        );
+
+      const candidatePlayers = room.players.filter(
+        (p) => p.role !== 'forensic' && p.token !== bot.token
       );
-      if (suspect) {
-        const mCard = suspect.meansCards.find(
-          (c) => c.name === decision.wantToSolve?.meansName
+
+      let chosenSolve: {
+        suspectToken: string;
+        suspectNickname: string;
+        meansId: string;
+        meansName: string;
+        evidenceId: string;
+        evidenceName: string;
+      } | null = null;
+
+      if (decision.wantToSolve) {
+        const suspect = findByFuzzyName(
+          candidatePlayers,
+          (p) => p.nickname,
+          decision.wantToSolve.suspectNickname
         );
-        const eCard = suspect.evidenceCards.find(
-          (c) => c.name === decision.wantToSolve?.evidenceName
-        );
-        if (mCard && eCard) {
-          const solveDelay = setTimeout(() => {
-            if (room.phase === 'INVESTIGATION' && bot.hasBadge) {
-              this.submitSolveAttempt(
-                room.roomId,
-                bot.token,
-                suspect.token,
-                mCard.id,
-                eCard.id
-              );
+        if (suspect) {
+          const mCard = findByFuzzyName(
+            suspect.meansCards,
+            (c) => c.name,
+            decision.wantToSolve.meansName
+          );
+          const eCard = findByFuzzyName(
+            suspect.evidenceCards,
+            (c) => c.name,
+            decision.wantToSolve.evidenceName
+          );
+          if (mCard && eCard && !alreadyTried(suspect.token, mCard.id, eCard.id)) {
+            chosenSolve = {
+              suspectToken: suspect.token,
+              suspectNickname: suspect.nickname,
+              meansId: mCard.id,
+              meansName: mCard.name,
+              evidenceId: eCard.id,
+              evidenceName: eCard.name,
+            };
+          } else {
+            // Suspect matched, pick their strongest unsolved pair against the Forensic board
+            const fallbackForSuspect = pickBestDeductionSolve({
+              botToken: bot.token,
+              role: bot.role,
+              activeTiles: room.activeTiles,
+              candidates: candidatePlayers,
+              solveAttempts: room.solveAttempts,
+              preferredSuspectToken: suspect.token,
+            });
+            if (fallbackForSuspect) {
+              chosenSolve = {
+                suspectToken: fallbackForSuspect.suspectToken,
+                suspectNickname: fallbackForSuspect.suspectNickname,
+                meansId: fallbackForSuspect.meansCard.id,
+                meansName: fallbackForSuspect.meansCard.name,
+                evidenceId: fallbackForSuspect.evidenceCard.id,
+                evidenceName: fallbackForSuspect.evidenceCard.name,
+              };
             }
-          }, 1500);
-          room.botTimers.push(solveDelay);
-          return true;
+          }
         }
+      }
+
+      // Final round (Round 3) safety net: never let an Investigator/Witness end the game with an unused Badge!
+      if (!chosenSolve && isFinalRound) {
+        const witnessSuspectTokens =
+          bot.role === 'witness'
+            ? [
+                ...(room.murdererToken ? [room.murdererToken] : []),
+                ...room.accompliceTokens,
+              ]
+            : [];
+        const bestDeduction = pickBestDeductionSolve({
+          botToken: bot.token,
+          role: bot.role,
+          activeTiles: room.activeTiles,
+          candidates: candidatePlayers,
+          solveAttempts: room.solveAttempts,
+          witnessSuspectTokens,
+        });
+        if (bestDeduction) {
+          chosenSolve = {
+            suspectToken: bestDeduction.suspectToken,
+            suspectNickname: bestDeduction.suspectNickname,
+            meansId: bestDeduction.meansCard.id,
+            meansName: bestDeduction.meansCard.name,
+            evidenceId: bestDeduction.evidenceCard.id,
+            evidenceName: bestDeduction.evidenceCard.name,
+          };
+          if (!decision.chatMessage) {
+            this.pushMessage(room, {
+              senderToken: bot.token,
+              senderName: bot.nickname,
+              text: `รอบสุดท้ายแล้วต้องวัดใจ! จากเบาะแสบนกระดานขอชี้ตัว ${bestDeduction.suspectNickname} ใช้ "${bestDeduction.meansCard.name}" กับหลักฐาน "${bestDeduction.evidenceCard.name}" เลยแล้วกัน!`,
+              kind: 'chat',
+              isBot: bot.isBot,
+              isAiTakeover: !bot.isBot && bot.isBotControlled,
+            });
+            this.emitSound(room.roomId, 'chat');
+            this.broadcast(room);
+          }
+        }
+      }
+
+      if (chosenSolve) {
+        const target = chosenSolve;
+        const solveDelay = setTimeout(() => {
+          if (room.phase === 'INVESTIGATION' && bot.hasBadge) {
+            this.submitSolveAttempt(
+              room.roomId,
+              bot.token,
+              target.suspectToken,
+              target.meansId,
+              target.evidenceId
+            );
+          }
+        }, 1500);
+        room.botTimers.push(solveDelay);
+        return true;
       }
     }
 
@@ -2571,6 +2714,31 @@ export class GameManager {
       room.accompliceTokens.includes(p.token)
     );
 
+    const botsWithPersonality = room.players
+      .filter((p) => p.isBot && p.personality && p.role)
+      .map((p) => ({
+        token: p.token,
+        nickname: p.nickname,
+        role: p.role!,
+        personality: p.personality!,
+      }));
+
+    // Order post-game speakers so key roles (Forensic, Murderer, Accomplice, Witness) appear first
+    const roleOrder: Record<RoleType, number> = {
+      forensic: 0,
+      murderer: 1,
+      accomplice: 2,
+      witness: 3,
+      investigator: 4,
+    };
+    const orderedBots = [...botsWithPersonality].sort(
+      (a, b) => roleOrder[a.role] - roleOrder[b.role]
+    );
+
+    const forensicPlayer = room.players.find(
+      (p) => p.token === room.forensicToken
+    );
+
     room.gameOver = {
       winner,
       reason,
@@ -2591,6 +2759,7 @@ export class GameManager {
         personalityLabel: p.personality?.label,
       })),
       postGameReactions: [],
+      postGameReactionsStatus: orderedBots.length > 0 ? 'loading' : 'ready',
     };
 
     this.pushMessage(room, {
@@ -2606,30 +2775,53 @@ export class GameManager {
     );
     this.broadcast(room);
 
-    // Fetch AI bot post-game commentary asynchronously without delaying summary modal
-    const botsWithPersonality = room.players
-      .filter((p) => p.isBot && p.personality && p.role)
-      .map((p) => ({
-        token: p.token,
-        nickname: p.nickname,
-        role: p.role!,
-        personality: p.personality!,
-      }));
-    if (botsWithPersonality.length > 0) {
+    // Fetch rich AI bot post-game debrief asynchronously for ALL AI bots in the room
+    if (orderedBots.length > 0) {
       void generatePostGameReactions({
         winner,
         reason,
+        forensicName: forensicPlayer?.nickname ?? 'นักนิติวิทยาศาสตร์',
         murdererName: room.gameOver.murdererName,
+        accompliceNames: room.gameOver.accompliceNames,
         witnessName: room.gameOver.witnessName,
+        witnessHuntTargetName: room.gameOver.witnessHuntTargetName,
+        witnessHuntSuccess: room.gameOver.witnessHuntSuccess,
         solutionMeans: room.gameOver.solutionMeans.name,
         solutionEvidence: room.gameOver.solutionEvidence.name,
-        bots: shuffle(botsWithPersonality),
-      }).then((reactions) => {
-        if (room.phase === 'GAME_OVER' && room.gameOver && reactions.length > 0) {
-          room.gameOver.postGameReactions = reactions;
+        solveAttempts: [...room.solveAttempts],
+        recentChat: [...room.chat],
+        roleReveal: room.gameOver.roleReveal.map((r) => ({
+          nickname: r.nickname,
+          role: r.role,
+        })),
+        bots: orderedBots,
+      })
+        .then((reactions) => {
+          if (room.phase !== 'GAME_OVER' || !room.gameOver) return;
+          if (reactions.length > 0) {
+            room.gameOver.postGameReactions = reactions;
+            room.gameOver.postGameReactionsStatus = 'ready';
+            for (const rx of reactions) {
+              this.pushMessage(room, {
+                senderToken: rx.token,
+                senderName: `${rx.nickname} (${ROLE_METADATA[rx.role].nameTh})`,
+                text: rx.text,
+                kind: 'chat',
+                isBot: true,
+              });
+            }
+            this.emitSound(room.roomId, 'chat');
+          } else {
+            room.gameOver.postGameReactionsStatus = 'error';
+          }
           this.broadcast(room);
-        }
-      });
+        })
+        .catch(() => {
+          if (room.phase === 'GAME_OVER' && room.gameOver) {
+            room.gameOver.postGameReactionsStatus = 'error';
+            this.broadcast(room);
+          }
+        });
     }
   }
 

@@ -5,8 +5,10 @@ import type {
   ChatMessage,
   EvidenceCard,
   MeansCard,
+  PostGameReaction,
   RoleType,
   SceneTile,
+  SolveAttempt,
 } from '../shared/types.ts';
 import { ROLE_METADATA } from '../shared/gameData.ts';
 
@@ -177,7 +179,7 @@ async function callSingleGroqModel(
   systemInstruction: string,
   userPrompt: string,
   jsonMode: boolean,
-  options?: { temperature?: number; timeoutMs?: number }
+  options?: { temperature?: number; timeoutMs?: number; maxTokens?: number }
 ): Promise<{ text: string | null; status?: number; error?: string }> {
   const controller = new AbortController();
   const timeoutId = setTimeout(
@@ -197,7 +199,7 @@ async function callSingleGroqModel(
         { role: 'system', content: effectiveSystem },
         { role: 'user', content: userPrompt },
       ],
-      max_tokens: 900,
+      max_tokens: options?.maxTokens ?? 900,
       temperature: options?.temperature ?? 0.7,
     };
     if (jsonMode) {
@@ -246,7 +248,7 @@ async function callGroq(
   systemInstruction: string,
   userPrompt: string,
   jsonMode: boolean,
-  options?: { temperature?: number; timeoutMs?: number }
+  options?: { temperature?: number; timeoutMs?: number; maxTokens?: number }
 ): Promise<LlmResult> {
   const groqKey = getGroqKey();
   if (!groqKey) {
@@ -504,6 +506,7 @@ async function callLlm(
     responseSchema?: Record<string, unknown>;
     temperature?: number;
     timeoutMs?: number;
+    maxTokens?: number;
   }
 ): Promise<LlmResult> {
   const groqKey = getGroqKey();
@@ -526,7 +529,11 @@ async function callLlm(
       systemInstruction,
       userPrompt,
       Boolean(options?.jsonMode),
-      { temperature: options?.temperature, timeoutMs }
+      {
+        temperature: options?.temperature,
+        timeoutMs,
+        maxTokens: options?.maxTokens,
+      }
     );
     if (groqRes.text) {
       return {
@@ -582,7 +589,8 @@ function formatBoardContext(
   round: number,
   tiles: ActiveSceneTile[],
   players: CompactPlayerSummary[],
-  recentChat: ChatMessage[]
+  recentChat: ChatMessage[],
+  solveAttempts: SolveAttempt[] = []
 ): string {
   const tileLines = tiles
     .filter((t) => !t.isHiddenTemporarily)
@@ -605,6 +613,14 @@ function formatBoardContext(
     )
     .join('\n');
 
+  const failedAttempts = solveAttempts
+    .filter((a) => !a.correct)
+    .map(
+      (a) =>
+        `- ${a.guesserName} ทายผิดไปแล้ว: ${a.suspectName} (${a.meansCard.name} + ${a.evidenceCard.name})`
+    )
+    .join('\n');
+
   // Strictly prune to last 8-10 chat messages for token efficiency
   const prunedChat = recentChat
     .filter((m) => m.kind === 'chat' || m.kind === 'solve')
@@ -619,6 +635,9 @@ function formatBoardContext(
     ``,
     `ไพ่ของผู้ต้องสงสัยทุกคนบนโต๊ะ:`,
     cardLines,
+    ...(failedAttempts
+      ? [``, `คู่ที่ทายผิดไปแล้ว (ห้ามทายซ้ำเด็ดขาด!):`, failedAttempts]
+      : []),
     ``,
     `แชทล่าสุด (9 ข้อความล่าสุด):`,
     prunedChat || '(ยังไม่มีใครพูด)',
@@ -691,6 +710,7 @@ export async function generateBotDiscussionTurn(params: {
   tiles: ActiveSceneTile[];
   players: CompactPlayerSummary[];
   recentChat: ChatMessage[];
+  solveAttempts?: SolveAttempt[];
   secretInfo: {
     murdererName?: string;
     solutionMeans?: string;
@@ -707,6 +727,7 @@ export async function generateBotDiscussionTurn(params: {
     tiles,
     players,
     recentChat,
+    solveAttempts = [],
     secretInfo,
   } = params;
 
@@ -714,6 +735,14 @@ export async function generateBotDiscussionTurn(params: {
     hasBadge &&
     (role === 'investigator' || role === 'witness') &&
     round >= 2;
+
+  const mustSolveNow = canConsiderSolving && round >= 3;
+
+  const solveInstruction = mustSolveNow
+    ? `⚠️ รอบสุดท้ายแล้ว (รอบ 3/3) และคุณยังมีตราตำรวจอยู่! หากไม่ชี้ตัวฆาตกรในคิวนี้ ฝ่ายสืบสวนจะแพ้ทันทีเมื่อจบรอบ! คุณ "ต้อง" ตั้งค่า shouldSolve = true และเลือก suspectNickname (ที่ไม่ใช่ตัวเองและไม่ใช่นิติเวช), meansName และ evidenceName ที่เชื่อมโยงกับกระสุนไม้บนกระดานมากที่สุด (ห้ามเลือกคู่ที่ทายผิดไปแล้ว) ใน message ให้ประกาศเหตุผลสั้นๆ ว่าทำไมคุณถึงตัดสินใจชี้ตัวคนนี้`
+    : canConsiderSolving
+      ? `คุณยังมีตราตำรวจอยู่ (รอบ ${round}/3) หากวิเคราะห์กระสุนไม้แล้วเห็นผู้ต้องสงสัยและคู่ไพ่ที่ตรงเบาะแสชัดเจน (มั่นใจประมาณ 65-70% ขึ้นไป) ให้กล้าตัดสินใจตั้งค่า shouldSolve = true พร้อมระบุ suspectNickname, meansName, evidenceName ให้ตรงตามรายการด้านล่างเป๊ะๆ (ห้ามเลือกคู่ที่ทายผิดไปแล้ว) หากยังไม่ชัดค่อยตั้ง shouldSolve = false`
+      : `ให้ตั้งค่า shouldSolve = false เสมอ`;
 
   const systemInstruction = [
     `คุณกำลังเล่นบอร์ดเกม "CS Files (แฟ้มคดีปริศนา / Deception: Murder in Hong Kong)" เป็นภาษาไทยร่วมกับเพื่อนๆ`,
@@ -726,15 +755,15 @@ export async function generateBotDiscussionTurn(params: {
     ``,
     buildRoleGuidance(role, botNickname, secretInfo),
     ``,
-    canConsiderSolving
-      ? `คุณยังมีตราตำรวจอยู่ (รอบ ${round}/3) หากมั่นใจมากเกิน 80% ว่าใครคือฆาตกรและไพ่คู่ไหนคือคำตอบ ให้ตั้งค่า shouldSolve = true พร้อมระบุชื่อผู้ต้องสงสัย ชื่อไพ่อาวุธ และชื่อไพ่หลักฐานให้ตรงตามรายการเป๊ะๆ มิฉะนั้นตั้งค่า shouldSolve = false`
-      : `ให้ตั้งค่า shouldSolve = false เสมอ`,
+    solveInstruction,
   ].join('\n');
 
   const userPrompt = [
-    formatBoardContext(round, tiles, players, recentChat),
+    formatBoardContext(round, tiles, players, recentChat, solveAttempts),
     ``,
-    `ตอบเป็น JSON ตามโครงสร้างนี้เท่านั้น: {"message": "ข้อความแชทภาษาไทยของคุณ", "shouldSolve": false, "suspectNickname": "", "meansName": "", "evidenceName": ""}`,
+    mustSolveNow
+      ? `ตอบเป็น JSON ตามโครงสร้างนี้เท่านั้น (ต้องตั้ง shouldSolve เป็น true และกรอกชื่อผู้ต้องสงสัย/อาวุธ/หลักฐานให้ครบตามรายการด้านบน): {"message": "ข้อความแชทประกาศชี้ตัวฆาตกร", "shouldSolve": true, "suspectNickname": "ชื่อผู้ต้องสงสัย", "meansName": "ชื่อไพ่อาวุธ", "evidenceName": "ชื่อไพ่หลักฐาน"}`
+      : `ตอบเป็น JSON ตามโครงสร้างนี้เท่านั้น (ตั้ง shouldSolve เป็น true เมื่อพร้อมชี้ตัว หรือ false เมื่อรอเบาะแสเพิ่ม): {"message": "ข้อความแชทภาษาไทยของคุณ", "shouldSolve": true หรือ false, "suspectNickname": "", "meansName": "", "evidenceName": ""}`,
   ].join('\n');
 
   const res = await callLlm(systemInstruction, userPrompt, {
@@ -1600,46 +1629,205 @@ export async function pickAiWitnessTarget(
 }
 
 // ============================================================================
-// 6. POST-GAME AI BOT REACTIONS
+// 5B. DETERMINISTIC ROUND-3 DEDUCTION SOLVER (USED WHEN BOT MUST ACCUSE)
+// ============================================================================
+export function pickBestDeductionSolve(params: {
+  botToken: string;
+  role: RoleType;
+  activeTiles: ActiveSceneTile[];
+  candidates: Array<{
+    token: string;
+    nickname: string;
+    meansCards: MeansCard[];
+    evidenceCards: EvidenceCard[];
+  }>;
+  solveAttempts: SolveAttempt[];
+  witnessSuspectTokens?: string[];
+  preferredSuspectToken?: string;
+}): {
+  suspectToken: string;
+  suspectNickname: string;
+  meansCard: MeansCard;
+  evidenceCard: EvidenceCard;
+  score: number;
+} | null {
+  const {
+    botToken,
+    role,
+    activeTiles,
+    candidates,
+    solveAttempts,
+    witnessSuspectTokens = [],
+    preferredSuspectToken,
+  } = params;
+
+  const triedKeys = new Set(
+    solveAttempts.map(
+      (a) => `${a.suspectToken}:${a.meansCard.id}:${a.evidenceCard.id}`
+    )
+  );
+
+  const visibleTiles = activeTiles.filter(
+    (t) => !t.isHiddenTemporarily && t.bulletIndex !== null
+  );
+
+  let pool = candidates.filter((c) => c.token !== botToken);
+  if (preferredSuspectToken) {
+    const exact = pool.filter((c) => c.token === preferredSuspectToken);
+    if (exact.length > 0) pool = exact;
+  } else if (role === 'witness' && witnessSuspectTokens.length > 0) {
+    const witnessPool = pool.filter((c) =>
+      witnessSuspectTokens.includes(c.token)
+    );
+    if (witnessPool.length > 0) pool = witnessPool;
+  }
+
+  let best: {
+    suspectToken: string;
+    suspectNickname: string;
+    meansCard: MeansCard;
+    evidenceCard: EvidenceCard;
+    score: number;
+  } | null = null;
+
+  for (const suspect of pool) {
+    for (const mCard of suspect.meansCards) {
+      for (const eCard of suspect.evidenceCards) {
+        const key = `${suspect.token}:${mCard.id}:${eCard.id}`;
+        if (triedKeys.has(key)) continue;
+
+        let totalScore = 0;
+        for (const tile of visibleTiles) {
+          if (tile.bulletIndex !== null) {
+            totalScore += scoreForensicOption(
+              tile,
+              tile.bulletIndex,
+              mCard,
+              eCard
+            );
+          }
+          if (
+            tile.extraBulletIndex !== null &&
+            tile.extraBulletIndex !== undefined
+          ) {
+            totalScore +=
+              scoreForensicOption(tile, tile.extraBulletIndex, mCard, eCard) *
+              0.7;
+          }
+        }
+
+        if (!best || totalScore > best.score) {
+          best = {
+            suspectToken: suspect.token,
+            suspectNickname: suspect.nickname,
+            meansCard: mCard,
+            evidenceCard: eCard,
+            score: totalScore,
+          };
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
+// ============================================================================
+// 6. POST-GAME AI BOT REACTIONS (ALL AI BOTS DEBRIEF AFTER ROLE REVEAL)
 // ============================================================================
 export async function generatePostGameReactions(params: {
   winner: 'investigators' | 'murderer';
   reason: string;
+  forensicName: string;
   murdererName: string;
+  accompliceNames: string[];
   witnessName?: string;
+  witnessHuntTargetName?: string;
+  witnessHuntSuccess?: boolean;
   solutionMeans: string;
   solutionEvidence: string;
+  solveAttempts: SolveAttempt[];
+  recentChat: ChatMessage[];
+  roleReveal: Array<{ nickname: string; role: RoleType }>;
   bots: Array<{
     token: string;
     nickname: string;
     role: RoleType;
     personality: AiPersonality;
   }>;
-}): Promise<Array<{ token: string; nickname: string; role: RoleType; text: string }>> {
-  const selected = params.bots.slice(0, 3);
+}): Promise<PostGameReaction[]> {
+  const selected = params.bots.slice(0, 8);
   if (selected.length === 0) return [];
 
   const botDescriptions = selected
     .map(
       (b) =>
-        `- ${b.nickname} (บทบาท: ${ROLE_METADATA[b.role].nameTh}, อายุ ${b.personality.age} ปี, ${b.personality.pronounRules})`
+        `- ${b.nickname} | บทบาท: ${ROLE_METADATA[b.role].nameTh} | บุคลิก: ${b.personality.label} (อายุ ${b.personality.age} ปี) | สรรพนาม: ${b.personality.pronounRules}`
     )
     .join('\n');
 
+  const roleList = params.roleReveal
+    .map((r) => `${r.nickname}=${ROLE_METADATA[r.role].nameTh}`)
+    .join(', ');
+
+  const solveSummary =
+    params.solveAttempts.length > 0
+      ? params.solveAttempts
+          .map(
+            (a) =>
+              `- รอบ ${a.round}: ${a.guesserName} ชี้ตัว ${a.suspectName} (${a.meansCard.name} + ${a.evidenceCard.name}) -> ${a.correct ? 'ถูก!' : 'ผิด!'}`
+          )
+          .join('\n')
+      : '(ไม่มีใครชี้ตัวฆาตกรเลยตลอดทั้งเกม)';
+
+  const chatHighlights = params.recentChat
+    .filter((m) => m.kind === 'chat' || m.kind === 'solve')
+    .slice(-12)
+    .map((m) => `${m.senderName}: ${m.text}`)
+    .join('\n');
+
   const systemInstruction = [
-    'เกม CS Files เพิ่งจบลงแล้ว ให้สร้างคอมเมนต์สั้นๆ หลังจบเกม (คนละ 1 ประโยค ไม่เกิน 110 ตัวอักษร) ให้บอทแต่ละคนตามบุคลิกและสรรพนามของตัวเองอย่างเคร่งครัด ห้ามเขียนคำว่า "กู-มึง" ติดกัน',
+    `เกม CS Files (แฟ้มคดีปริศนา) เพิ่งจบลงและเปิดเผยบทบาทของทุกคนบนโต๊ะแล้ว!`,
+    `ให้สร้าง "ความในใจ / เสียงบ่น / แซวกันหลังจบเกม" ให้บอท AI **ครบทุกคนตามรายชื่อด้านล่าง** (คนละ 1-2 ประโยค ยาวประมาณ 70-160 ตัวอักษร)`,
+    `แนวทางการเขียนให้สนุกสมจริงเหมือนเพื่อนคนไทยเพิ่งเล่นบอร์ดเกมจบ:`,
+    `- ทุกคนเพิ่งรู้ความจริงแล้วว่าใครเป็น ฆาตกร / ผู้สมรู้ร่วมคิด / นิติเวช / พยาน / ผู้สืบสวน`,
+    `- ให้แต่ละคนพูดถึง **ความคิดของตัวเองตอนเล่น** และ **เอ่ยชื่อแซว บ่น หรือชมผู้เล่นคนอื่นแบบตรงๆ** เช่น:`,
+    `  * นิติเวช: ได้ฤกษ์พูดสักที! บ่นว่าปักเบาะแสชัดขนาดนั้นทำไมไม่มีใครเก็ต หรือชมคนที่เดาออก`,
+    `  * ฆาตกร: ขิงความเนียนถ้าชนะ หรือโอดครวญว่าโดนใครจับโป๊ะ / นิติเวชใบ้ตรงเกินถ้าแพ้`,
+    `  * ผู้สมรู้ร่วมคิด: ขิงเรื่องปั่นโยนขี้ให้คนอื่น หรือบ่นฆาตกร/พยาน`,
+    `  * พยาน: ระบายความลุ้นตอนต้องใบ้แบบเนียนๆ กลัวโดนยิงสวน`,
+    `  * ผู้สืบสวน: ช็อกที่โดนฆาตกร/ผู้สมรู้ร่วมคิดหลอก, แซวเพื่อนที่ทายผิด หรือบ่นว่าคิดไว้แล้วเชียวแต่ไม่กล้าชี้ / บ่นนิติเวชใบ้ยาก`,
+    `- ยึดบุคลิก อายุ และสรรพนามของบอทแต่ละคนอย่างเคร่งครัด ห้ามเขียนคำว่า "กู-มึง" ติดกันเป็นคำคู่`,
+    ``,
+    `รายชื่อบอท AI ที่ต้องสร้างความเห็นให้ครบทุกคน (${selected.length} คน):`,
     botDescriptions,
   ].join('\n');
 
   const userPrompt = [
     `ผู้ชนะ: ${params.winner === 'investigators' ? 'ฝ่ายสืบสวน' : 'ฝ่ายฆาตกร'}`,
-    `สรุปเหตุการณ์: ${params.reason}`,
-    `ฆาตกร: ${params.murdererName} | อาวุธ: ${params.solutionMeans} | หลักฐาน: ${params.solutionEvidence}${params.witnessName ? ` | พยานตัวจริง: ${params.witnessName}` : ''}`,
-    `ตอบเป็น JSON: {"reactions": [{"nickname": "...", "text": "..."}]}`,
+    `สรุปผลเกม: ${params.reason}`,
+    `บทบาททุกคน: ${roleList}`,
+    `เฉลยความจริง: นิติเวช=${params.forensicName} | ฆาตกร=${params.murdererName}${params.accompliceNames.length > 0 ? ` | ผู้สมรู้ร่วมคิด=${params.accompliceNames.join(', ')}` : ''}${params.witnessName ? ` | พยาน=${params.witnessName}` : ''}`,
+    `อาวุธจริง: ${params.solutionMeans} | หลักฐานจริง: ${params.solutionEvidence}`,
+    ...(params.witnessHuntTargetName
+      ? [
+          `ช่วงยิงพยาน: ฆาตกรยิง ${params.witnessHuntTargetName} (${params.witnessHuntSuccess ? 'ยิงโดนพยานตัวจริง พลิกชนะ!' : 'ยิงพลาด!'})`,
+        ]
+      : []),
+    ``,
+    `ประวัติการชี้ตัวฆาตกร:`,
+    solveSummary,
+    ``,
+    `แชทช่วงสำคัญระหว่างเกม:`,
+    chatHighlights || '(ไม่มีแชท)',
+    ``,
+    `ตอบเป็น JSON ที่มีครบทั้ง ${selected.length} คนเท่านั้น: {"reactions": [{"nickname": "ชื่อบอทเป๊ะๆ", "text": "ความในใจและเสียงบ่นหลังจบเกม"}]}`,
   ].join('\n');
 
   const res = await callLlm(systemInstruction, userPrompt, {
     jsonMode: true,
+    maxTokens: 1600,
+    timeoutMs: 18000,
     responseSchema: {
       type: Type.OBJECT,
       properties: {
@@ -1662,19 +1850,25 @@ export async function generatePostGameReactions(params: {
     const parsed = JSON.parse(res.text) as {
       reactions?: Array<{ nickname?: string; text?: string }>;
     };
-    const out: Array<{
-      token: string;
-      nickname: string;
-      role: RoleType;
-      text: string;
-    }> = [];
+    const out: PostGameReaction[] = [];
+    const usedTokens = new Set<string>();
     for (const r of parsed.reactions ?? []) {
-      const bot = selected.find((b) => b.nickname === r.nickname?.trim());
-      if (bot && r.text?.trim()) {
+      const rawName = (r.nickname ?? '').trim();
+      if (!rawName || !r.text?.trim()) continue;
+      const bot =
+        selected.find((b) => b.nickname === rawName) ??
+        selected.find(
+          (b) =>
+            !usedTokens.has(b.token) &&
+            (rawName.includes(b.nickname) || b.nickname.includes(rawName))
+        );
+      if (bot && !usedTokens.has(bot.token)) {
+        usedTokens.add(bot.token);
         out.push({
           token: bot.token,
           nickname: bot.nickname,
           role: bot.role,
+          personalityLabel: bot.personality.label,
           text: r.text.trim().replace(/กู\s*-\s*มึง/g, 'กูกับมึง'),
         });
       }
