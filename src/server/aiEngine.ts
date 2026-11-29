@@ -10,8 +10,19 @@ import type {
 } from '../shared/types.ts';
 import { ROLE_METADATA } from '../shared/gameData.ts';
 
-const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
+const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
+const GROQ_FALLBACK_CANDIDATES = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+];
+
 const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
 const PLACEHOLDER_KEYS = new Set([
   'YOUR_GROQ_API_KEY',
@@ -19,6 +30,15 @@ const PLACEHOLDER_KEYS = new Set([
   'YOUR_GEMINI_API_KEY',
   'MY_GEMINI_API_KEY',
 ]);
+
+// Runtime provider health caches so retired (404) or rate-limited (429) models are skipped automatically
+let cachedWorkingGroqModel: string | null = null;
+const deadGroqModels = new Set<string>();
+const groqCooldownUntil = new Map<string, number>();
+let discoveredGroqModels: string[] = [];
+let discoveredGroqAt = 0;
+
+const geminiCooldownUntil = new Map<string, number>();
 
 let geminiClient: GoogleGenAI | null = null;
 let cachedGeminiKey: string | undefined;
@@ -29,7 +49,7 @@ function getGroqKey(): string | null {
   return key;
 }
 
-function getGroqModel(): string {
+function getPreferredGroqModel(): string {
   return process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL;
 }
 
@@ -50,8 +70,12 @@ function getGeminiClient(): GoogleGenAI | null {
   return geminiClient;
 }
 
-function getGeminiModel(): string {
-  return process.env.GEMINI_MODEL_PRIMARY?.trim() || DEFAULT_GEMINI_MODEL;
+function getGeminiCandidateModels(): string[] {
+  const primary =
+    process.env.GEMINI_MODEL_PRIMARY?.trim() || DEFAULT_GEMINI_MODEL;
+  const secondary =
+    process.env.GEMINI_MODEL_FALLBACK?.trim() || DEFAULT_GEMINI_FALLBACK_MODEL;
+  return Array.from(new Set([primary, secondary, DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_FALLBACK_MODEL]));
 }
 
 export function getAiProviderStatus(): {
@@ -67,20 +91,94 @@ export function getAiProviderStatus(): {
 interface LlmResult {
   text: string | null;
   provider?: 'groq' | 'gemini';
+  model?: string;
   error?: string;
 }
 
-async function callGroq(
+function stripReasoningTags(raw: string): string {
+  return raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
+}
+
+function isGroqChatModel(modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  const excluded = [
+    'whisper',
+    'tts',
+    'orpheus',
+    'guard',
+    'safeguard',
+    'embed',
+    'moderation',
+    'audio',
+    'speech',
+    'distil-whisper',
+    'playai',
+  ];
+  return !excluded.some((token) => lower.includes(token));
+}
+
+function scoreGroqModelPriority(modelId: string): number {
+  const lower = modelId.toLowerCase();
+  if (lower === 'openai/gpt-oss-120b') return 100;
+  if (lower === 'openai/gpt-oss-20b') return 92;
+  if (lower.includes('qwen3-32b')) return 88;
+  if (lower.includes('llama-4-maverick')) return 86;
+  if (lower.includes('llama-4-scout')) return 84;
+  if (lower.includes('gpt-oss')) return 80;
+  if (lower.includes('qwen')) return 75;
+  if (lower.includes('llama-3.3-70b')) return 72;
+  if (lower.includes('llama')) return 65;
+  if (lower.includes('compound')) return 40;
+  return 50;
+}
+
+async function discoverLiveGroqModels(groqKey: string): Promise<string[]> {
+  const now = Date.now();
+  if (discoveredGroqModels.length > 0 && now - discoveredGroqAt < 10 * 60 * 1000) {
+    return discoveredGroqModels;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${groqKey}` },
+      signal: controller.signal,
+    });
+    if (!res.ok) return discoveredGroqModels;
+    const data = (await res.json()) as { data?: Array<{ id?: string }> };
+    const ids = (data.data ?? [])
+      .map((m) => m.id?.trim() ?? '')
+      .filter((id) => id.length > 0 && isGroqChatModel(id))
+      .sort((a, b) => scoreGroqModelPriority(b) - scoreGroqModelPriority(a));
+
+    if (ids.length > 0) {
+      discoveredGroqModels = ids;
+      discoveredGroqAt = now;
+      console.log(
+        `[AI Engine] Discovered ${ids.length} active Groq chat models:`,
+        ids.slice(0, 6).join(', ')
+      );
+    }
+    return discoveredGroqModels;
+  } catch {
+    return discoveredGroqModels;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callSingleGroqModel(
+  groqKey: string,
+  groqModel: string,
   systemInstruction: string,
   userPrompt: string,
   jsonMode: boolean,
   options?: { temperature?: number; timeoutMs?: number }
-): Promise<LlmResult> {
-  const groqKey = getGroqKey();
-  if (!groqKey) {
-    return { text: null, error: 'GROQ_API_KEY not configured' };
-  }
-
+): Promise<{ text: string | null; status?: number; error?: string }> {
   const controller = new AbortController();
   const timeoutId = setTimeout(
     () => controller.abort(),
@@ -88,7 +186,6 @@ async function callGroq(
   );
 
   try {
-    const groqModel = getGroqModel();
     const effectiveSystem =
       jsonMode && !/json/i.test(`${systemInstruction}\n${userPrompt}`)
         ? `${systemInstruction}\nRespond strictly in valid JSON.`
@@ -100,8 +197,8 @@ async function callGroq(
         { role: 'system', content: effectiveSystem },
         { role: 'user', content: userPrompt },
       ],
-      max_tokens: 420,
-      temperature: options?.temperature ?? 0.75,
+      max_tokens: 900,
+      temperature: options?.temperature ?? 0.7,
     };
     if (jsonMode) {
       body.response_format = { type: 'json_object' };
@@ -121,26 +218,147 @@ async function callGroq(
       const errBody = await res.text().catch(() => '');
       return {
         text: null,
-        error: `Groq API HTTP ${res.status}: ${errBody.slice(0, 120)}`,
+        status: res.status,
+        error: `HTTP ${res.status}: ${errBody.slice(0, 180)}`,
       };
     }
 
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
-    const content = data.choices?.[0]?.message?.content?.trim() ?? null;
+    const rawContent = data.choices?.[0]?.message?.content ?? '';
+    const content = stripReasoningTags(rawContent);
     if (!content) {
-      return { text: null, error: 'Groq returned empty text' };
+      return { text: null, status: 200, error: 'Groq returned empty text' };
     }
-    return { text: content, provider: 'groq' };
+    return { text: content, status: 200 };
   } catch (err) {
     return {
       text: null,
-      error: `Groq network error: ${err instanceof Error ? err.message : String(err)}`,
+      error: `Network error: ${err instanceof Error ? err.message : String(err)}`,
     };
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+async function callGroq(
+  systemInstruction: string,
+  userPrompt: string,
+  jsonMode: boolean,
+  options?: { temperature?: number; timeoutMs?: number }
+): Promise<LlmResult> {
+  const groqKey = getGroqKey();
+  if (!groqKey) {
+    return { text: null, error: 'GROQ_API_KEY not configured' };
+  }
+
+  const now = Date.now();
+  const buildCandidateList = (extra: string[] = []): string[] => {
+    const ordered: string[] = [];
+    if (cachedWorkingGroqModel) ordered.push(cachedWorkingGroqModel);
+    ordered.push(getPreferredGroqModel());
+    ordered.push(...extra);
+    ordered.push(...discoveredGroqModels);
+    ordered.push(...GROQ_FALLBACK_CANDIDATES);
+
+    const unique: string[] = [];
+    for (const m of ordered) {
+      if (!m || unique.includes(m)) continue;
+      if (deadGroqModels.has(m)) continue;
+      const until = groqCooldownUntil.get(m) ?? 0;
+      if (until > now) continue;
+      unique.push(m);
+    }
+    return unique;
+  };
+
+  let candidates = buildCandidateList();
+  if (candidates.length === 0) {
+    const discovered = await discoverLiveGroqModels(groqKey);
+    candidates = buildCandidateList(discovered);
+  }
+
+  let lastError = 'No active Groq chat models available';
+  let discoveredThisCall = false;
+  const tried = new Set<string>();
+
+  for (let i = 0; i < candidates.length && tried.size < 4; i++) {
+    const model = candidates[i];
+    if (tried.has(model)) continue;
+    tried.add(model);
+
+    let attempt = await callSingleGroqModel(
+      groqKey,
+      model,
+      systemInstruction,
+      userPrompt,
+      jsonMode,
+      options
+    );
+
+    // If Groq rejected strict json_object formatting (HTTP 400 json_validate_failed), retry once without response_format
+    if (
+      !attempt.text &&
+      jsonMode &&
+      attempt.status === 400 &&
+      /json_validate_failed|response_format|failed to generate json/i.test(
+        attempt.error ?? ''
+      )
+    ) {
+      attempt = await callSingleGroqModel(
+        groqKey,
+        model,
+        systemInstruction,
+        userPrompt,
+        false,
+        options
+      );
+    }
+
+    if (attempt.text) {
+      if (cachedWorkingGroqModel !== model) {
+        cachedWorkingGroqModel = model;
+        console.log(`[AI Engine] Active Groq model locked: ${model}`);
+      }
+      return { text: attempt.text, provider: 'groq', model };
+    }
+
+    lastError = `${model} -> ${attempt.error ?? 'failed'}`;
+
+    // Fatal auth error: stop trying more Groq models immediately
+    if (attempt.status === 401 || attempt.status === 403) {
+      return { text: null, error: `Groq Auth ${attempt.error}` };
+    }
+
+    // Retired / inaccessible model (404 or model_decommissioned): mark dead and auto-discover live models
+    if (
+      attempt.status === 404 ||
+      /does not exist|decommissioned|not found/i.test(attempt.error ?? '')
+    ) {
+      deadGroqModels.add(model);
+      if (cachedWorkingGroqModel === model) cachedWorkingGroqModel = null;
+      if (!discoveredThisCall) {
+        discoveredThisCall = true;
+        const live = await discoverLiveGroqModels(groqKey);
+        for (const lm of live) {
+          if (!deadGroqModels.has(lm) && !candidates.includes(lm)) {
+            candidates.splice(i + 1, 0, lm);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Rate limit (429): short cooldown on this specific model and try next Groq model
+    if (attempt.status === 429) {
+      groqCooldownUntil.set(model, Date.now() + 90 * 1000);
+      if (cachedWorkingGroqModel === model) cachedWorkingGroqModel = null;
+      continue;
+    }
+  }
+
+  return { text: null, error: `Groq (${lastError})` };
 }
 
 async function callGemini(
@@ -157,50 +375,125 @@ async function callGemini(
     return { text: null, error: 'GEMINI_API_KEY not configured' };
   }
 
-  const timeoutMs = options?.timeoutMs ?? 15000;
-  let timeoutId: ReturnType<typeof setTimeout> | null = null;
-
-  try {
-    const geminiModel = getGeminiModel();
-    // Gemini 4 models (e.g. gemini-4-hydrogen) use thinkingConfig and must not receive deprecated sampling params
-    const config: Record<string, unknown> = {
-      systemInstruction,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-    };
-    if (options?.jsonMode) {
-      config.responseMimeType = 'application/json';
-    }
-    if (options?.responseSchema) {
-      config.responseSchema = options.responseSchema;
-    }
-
-    const response = await Promise.race([
-      ai.models.generateContent({
-        model: geminiModel,
-        contents: userPrompt,
-        config,
-      }),
-      new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(
-          () => reject(new Error('Gemini API timeout')),
-          timeoutMs
-        );
-      }),
-    ]);
-
-    const text = response.text?.trim() ?? null;
-    if (!text) {
-      return { text: null, error: 'Gemini returned empty text' };
-    }
-    return { text, provider: 'gemini' };
-  } catch (err) {
+  const now = Date.now();
+  const candidates = getGeminiCandidateModels().filter(
+    (m) => (geminiCooldownUntil.get(m) ?? 0) <= now
+  );
+  if (candidates.length === 0) {
     return {
       text: null,
-      error: err instanceof Error ? err.message : String(err),
+      error: 'Gemini free-tier quota cooldown active (429 RESOURCE_EXHAUSTED)',
     };
-  } finally {
-    if (timeoutId) clearTimeout(timeoutId);
   }
+
+  const timeoutMs = options?.timeoutMs ?? 15000;
+  let lastError = 'Gemini failed';
+
+  for (const geminiModel of candidates) {
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const isFlashLite = geminiModel.includes('flash-lite');
+      // Gemini 4 models (e.g. gemini-4-hydrogen) use thinkingConfig and must not receive deprecated sampling params
+      const config: Record<string, unknown> = {
+        systemInstruction,
+        thinkingConfig: {
+          thinkingLevel: isFlashLite
+            ? ThinkingLevel.MINIMAL
+            : ThinkingLevel.LOW,
+        },
+      };
+      if (options?.jsonMode) {
+        config.responseMimeType = 'application/json';
+      }
+      if (options?.responseSchema) {
+        config.responseSchema = options.responseSchema;
+      }
+
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model: geminiModel,
+          contents: userPrompt,
+          config,
+        }),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error('Gemini API timeout')),
+            timeoutMs
+          );
+        }),
+      ]);
+
+      const text = response.text?.trim() ?? null;
+      if (text) {
+        return { text, provider: 'gemini', model: geminiModel };
+      }
+      lastError = `${geminiModel} returned empty text`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastError = `${geminiModel} -> ${msg.slice(0, 180)}`;
+
+      if (/429|RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+        geminiCooldownUntil.set(geminiModel, Date.now() + 10 * 60 * 1000);
+        continue;
+      }
+      if (/404|NOT_FOUND/i.test(msg)) {
+        geminiCooldownUntil.set(geminiModel, Date.now() + 60 * 60 * 1000);
+        continue;
+      }
+      if (/401|403|API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+        return { text: null, error: `Gemini Auth error: ${msg.slice(0, 120)}` };
+      }
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  }
+
+  return { text: null, error: `Gemini (${lastError})` };
+}
+
+function summarizeProviderFailure(groqErr?: string, geminiErr?: string): string {
+  const parts: string[] = [];
+  if (groqErr) {
+    if (/401|403|Auth/i.test(groqErr)) {
+      parts.push('Groq API Key ไม่ถูกต้องหรือหมดอายุ');
+    } else if (/429|rate/i.test(groqErr)) {
+      parts.push('Groq ใช้งานเกิน Rate Limit ชั่วคราว');
+    } else if (/404|does not exist|decommissioned/i.test(groqErr)) {
+      parts.push('โมเดล Groq ที่ตั้งค่าไว้ถูกปลดประจำการแล้ว (แนะนำตั้ง GROQ_MODEL=openai/gpt-oss-120b)');
+    } else {
+      parts.push('Groq เชื่อมต่อไม่สำเร็จชั่วคราว');
+    }
+  }
+  if (geminiErr) {
+    if (/429|RESOURCE_EXHAUSTED|quota|cooldown/i.test(geminiErr)) {
+      parts.push('โควตาฟรีของ Gemini เต็มแล้ว (429)');
+    } else if (/401|403|API_KEY_INVALID|PERMISSION_DENIED/i.test(geminiErr)) {
+      parts.push('Gemini API Key ไม่ถูกต้อง (ตรวจสอบใน Settings > Secrets)');
+    } else {
+      parts.push('Gemini เชื่อมต่อไม่สำเร็จชั่วคราว');
+    }
+  }
+  return parts.length > 0
+    ? `ระบบ AI ไม่พร้อมใช้งานชั่วคราว: ${parts.join(' และ ')}`
+    : 'ระบบ AI ไม่พร้อมใช้งานชั่วคราว กรุณาตรวจสอบ GROQ_API_KEY / GEMINI_API_KEY';
+}
+
+function normalizeJsonOutput(raw: string): string {
+  const stripped = raw
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const firstObj = stripped.indexOf('{');
+  const lastObj = stripped.lastIndexOf('}');
+  if (firstObj !== -1 && lastObj > firstObj) {
+    return stripped.slice(firstObj, lastObj + 1);
+  }
+  const firstArr = stripped.indexOf('[');
+  const lastArr = stripped.lastIndexOf(']');
+  if (firstArr !== -1 && lastArr > firstArr) {
+    return stripped.slice(firstArr, lastArr + 1);
+  }
+  return stripped;
 }
 
 async function callLlm(
@@ -220,14 +513,14 @@ async function callLlm(
     return {
       text: null,
       error:
-        'ไม่พบ GROQ_API_KEY หรือ GEMINI_API_KEY ในระบบ — ใช้ระบบจับคู่คำสำคัญอัตโนมัติแทน',
+        'ไม่พบ GROQ_API_KEY หรือ GEMINI_API_KEY ในระบบ กรุณาตั้งค่าคีย์ใน Environment Variables หรือ Settings > Secrets',
     };
   }
 
   const timeoutMs = options?.timeoutMs ?? 15000;
   let groqError: string | undefined;
 
-  // 1. Primary Brain: Groq API (llama-3.3-70b-versatile) — ultra-fast chat & deduction
+  // 1. Primary Brain: Groq API (auto-discovers active models such as openai/gpt-oss-120b / gpt-oss-20b)
   if (groqKey) {
     const groqRes = await callGroq(
       systemInstruction,
@@ -236,12 +529,15 @@ async function callLlm(
       { temperature: options?.temperature, timeoutMs }
     );
     if (groqRes.text) {
-      return groqRes;
+      return {
+        ...groqRes,
+        text: options?.jsonMode ? normalizeJsonOutput(groqRes.text) : groqRes.text,
+      };
     }
     groqError = groqRes.error ?? 'Groq failed';
   }
 
-  // 2. Automatic Fallback: Google Gemini API (gemini-4-hydrogen via @google/genai)
+  // 2. Automatic Fallback: Google Gemini API (gemini-4-hydrogen -> gemini-3.1-flash-lite via @google/genai)
   if (ai) {
     const geminiRes = await callGemini(systemInstruction, userPrompt, {
       jsonMode: options?.jsonMode,
@@ -249,17 +545,24 @@ async function callLlm(
       timeoutMs,
     });
     if (geminiRes.text) {
-      return geminiRes;
+      return {
+        ...geminiRes,
+        text: options?.jsonMode ? normalizeJsonOutput(geminiRes.text) : geminiRes.text,
+      };
     }
+    console.warn(
+      `[AI Engine] All providers failed | Groq: ${groqError ?? 'unconfigured'} | Gemini: ${geminiRes.error ?? 'failed'}`
+    );
     return {
       text: null,
-      error: `AI Providers failed (Groq: ${groqError ?? 'unconfigured'} | Gemini: ${geminiRes.error ?? 'failed'})`,
+      error: summarizeProviderFailure(groqError, geminiRes.error),
     };
   }
 
+  console.warn(`[AI Engine] Groq failed (Gemini unconfigured): ${groqError}`);
   return {
     text: null,
-    error: `Groq API error: ${groqError ?? 'unknown'}`,
+    error: summarizeProviderFailure(groqError),
   };
 }
 
