@@ -430,23 +430,26 @@ export function GameBoard({
               </div>
             )}
 
-            {state.phase === 'INVESTIGATION' && self && !self.isBot && (
-              <button
-                type="button"
-                onClick={onToggleReady}
-                className={`hidden lg:flex px-3 py-1.5 rounded-lg text-xs font-semibold items-center gap-1.5 border transition-colors whitespace-nowrap ${
-                  self.isReady
-                    ? 'bg-emerald-600/25 border-emerald-400/60 text-emerald-200'
-                    : 'bg-white/5 hover:bg-white/10 border-white/15 text-slate-200'
-                }`}
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                {self.isReady ? 'ยืนยันแล้ว' : 'ข้ามรอบ'}
-                <span className="font-mono-num text-[11px] opacity-80">
-                  ({state.readyCount}/{state.humanActiveCount})
-                </span>
-              </button>
-            )}
+            {state.phase === 'INVESTIGATION' &&
+              self &&
+              !self.isBot &&
+              (isForensic || self.hasBadge) && (
+                <button
+                  type="button"
+                  onClick={onToggleReady}
+                  className={`hidden lg:flex px-3 py-1.5 rounded-lg text-xs font-semibold items-center gap-1.5 border transition-colors whitespace-nowrap ${
+                    self.isReady
+                      ? 'bg-emerald-600/25 border-emerald-400/60 text-emerald-200'
+                      : 'bg-white/5 hover:bg-white/10 border-white/15 text-slate-200'
+                  }`}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {self.isReady ? 'ยืนยันแล้ว' : 'ข้ามรอบ'}
+                  <span className="font-mono-num text-[11px] opacity-80">
+                    ({state.readyCount}/{state.humanActiveCount})
+                  </span>
+                </button>
+              )}
           </div>
 
           {/* Zone 3: Secret Role Pop-up Button + Solve CTA (Desktop) + Utility */}
@@ -565,23 +568,27 @@ export function GameBoard({
                 <Play className="w-4 h-4 fill-current" />
                 เข้าสู่ขั้นตอนวิเคราะห์เลย (Start Analysis)
               </button>
+            ) : self && !self.isBot && self.hasBadge ? (
+              <button
+                type="button"
+                onClick={onToggleReviewReady}
+                className={`min-h-[48px] px-4 py-2.5 rounded-xl font-display font-bold text-sm flex items-center justify-center gap-2 border transition-all whitespace-nowrap shrink-0 ${
+                  self.isReady
+                    ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400 text-white'
+                    : 'bg-amber-500 hover:bg-amber-400 border-amber-300 text-slate-950'
+                }`}
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {self.isReady
+                  ? `พร้อมวิเคราะห์แล้ว (${state.reviewReadyCount}/${state.reviewTotalCount})`
+                  : 'ปรึกษา/ตรวจหลักฐานครบแล้ว (พร้อมวิเคราะห์)'}
+              </button>
             ) : (
               self &&
               !self.isBot && (
-                <button
-                  type="button"
-                  onClick={onToggleReviewReady}
-                  className={`min-h-[48px] px-4 py-2.5 rounded-xl font-display font-bold text-sm flex items-center justify-center gap-2 border transition-all whitespace-nowrap shrink-0 ${
-                    self.isReady
-                      ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400 text-white'
-                      : 'bg-amber-500 hover:bg-amber-400 border-amber-300 text-slate-950'
-                  }`}
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                  {self.isReady
-                    ? `พร้อมวิเคราะห์แล้ว (${state.reviewReadyCount}/${state.reviewTotalCount})`
-                    : 'ปรึกษา/ตรวจหลักฐานครบแล้ว (พร้อมวิเคราะห์)'}
-                </button>
+                <div className="px-3.5 py-2.5 rounded-xl bg-slate-900/80 border border-white/10 text-xs font-medium text-slate-400 whitespace-nowrap shrink-0">
+                  ใช้สิทธิ์ชี้ตัวไปแล้ว · ข้ามคิววิเคราะห์อัตโนมัติ
+                </div>
               )
             )}
           </div>

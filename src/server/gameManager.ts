@@ -526,7 +526,7 @@ export class GameManager {
     } else if (room.phase === 'FORENSIC_SETUP' && room.forensicToken === player.token) {
       this.scheduleAiForensicSetup(room);
     } else if (room.phase === 'PRE_ANALYSIS_REVIEW') {
-      if (player.role !== 'forensic' && !player.isReady) {
+      if (player.role !== 'forensic' && player.hasBadge && !player.isReady) {
         const autoReady = setTimeout(() => {
           if (room.phase === 'PRE_ANALYSIS_REVIEW' && player.isBotControlled) {
             player.isReady = true;
@@ -1269,10 +1269,10 @@ export class GameManager {
     this.emitSound(room.roomId, 'phase');
     this.broadcast(room);
 
-    // Schedule 1–2 AI Bots to send brief consultation chat messages during review
+    // Schedule 1–2 AI Bots (who still have their badge) to send brief consultation chat messages during review
     const scheduledRound = room.round;
     const reviewBots = room.players.filter(
-      (p) => p.isBotControlled && p.role !== 'forensic'
+      (p) => p.isBotControlled && p.role !== 'forensic' && p.hasBadge
     );
     const chatBotCount = Math.min(
       reviewBots.length,
@@ -1359,6 +1359,11 @@ export class GameManager {
         error: 'นักนิติวิทยาศาสตร์กรุณาใช้ปุ่ม [ เข้าสู่ขั้นตอนวิเคราะห์เลย ]',
       };
     }
+    if (!player.hasBadge) {
+      return {
+        error: 'คุณใช้สิทธิ์ชี้ตัวคนร้ายไปแล้ว ไม่มีสิทธิ์กดพร้อมวิเคราะห์ (ระบบจะข้ามคิวให้อัตโนมัติ)',
+      };
+    }
 
     player.isReady = !player.isReady;
     this.broadcast(room);
@@ -1389,13 +1394,18 @@ export class GameManager {
 
   private checkPreAnalysisAllReady(room: ServerRoom) {
     if (room.phase !== 'PRE_ANALYSIS_REVIEW') return;
-    const reviewers = room.players.filter((p) => p.role !== 'forensic');
-    if (reviewers.length === 0) return;
+    const reviewers = room.players.filter(
+      (p) => p.role !== 'forensic' && p.hasBadge
+    );
+    if (reviewers.length === 0) {
+      this.beginInvestigationRound(room);
+      return;
+    }
     if (reviewers.every((p) => p.isReady)) {
       this.pushMessage(room, {
         senderToken: null,
         senderName: 'ระบบ',
-        text: 'ผู้เล่นทุกคนกดพร้อมวิเคราะห์ครบ 100% แล้ว — ตัดเข้าสู่ช่วงวิเคราะห์ทีละคนทันที!',
+        text: 'ผู้เล่นที่ยังมีสิทธิ์วิเคราะห์กดพร้อมครบ 100% แล้ว — ตัดเข้าสู่ช่วงวิเคราะห์ทีละคนทันที!',
         kind: 'system',
       });
       this.beginInvestigationRound(room);
@@ -1427,17 +1437,17 @@ export class GameManager {
       }
     }
 
-    // Build turn-by-turn speaker queue (all non-Forensic players in seat order)
+    // Build turn-by-turn speaker queue (ONLY non-Forensic players who still hold their badge)
     const queue = room.players
-      .filter((p) => p.role !== 'forensic')
+      .filter((p) => p.role !== 'forensic' && p.hasBadge)
       .map((p) => p.token);
     room.analysisQueue = queue;
     room.currentSpeakerIndex = 0;
 
-    // Rate-limit protection: select active AI bots per round, while guaranteeing
-    // every badge-holding Investigator/Witness bot gets a turn in the final round (Round 3)
+    // Rate-limit protection: select active AI bots per round (only those with badge),
+    // while guaranteeing every badge-holding Investigator/Witness bot gets a turn in Round 3
     const eligibleBots = room.players.filter(
-      (p) => p.isBotControlled && p.role !== 'forensic'
+      (p) => p.isBotControlled && p.role !== 'forensic' && p.hasBadge
     );
     const mustIncludeTokens =
       room.round >= room.maxRounds
@@ -1490,7 +1500,7 @@ export class GameManager {
 
     const speakerToken = room.analysisQueue[room.currentSpeakerIndex];
     const speaker = room.players.find((p) => p.token === speakerToken);
-    if (!speaker) {
+    if (!speaker || !speaker.hasBadge) {
       room.currentSpeakerIndex += 1;
       this.startSpeakerTurn(room);
       return;
@@ -2065,6 +2075,9 @@ export class GameManager {
     }
     const player = room.players.find((p) => p.token === playerToken);
     if (!player || player.isBot) return { error: 'ไม่พบผู้เล่น' };
+    if (player.role !== 'forensic' && !player.hasBadge) {
+      return { error: 'คุณใช้สิทธิ์ชี้ตัวไปแล้ว ระบบข้ามคิววิเคราะห์ให้อัตโนมัติ' };
+    }
 
     player.isReady = !player.isReady;
     this.broadcast(room);
@@ -2076,7 +2089,11 @@ export class GameManager {
     if (room.phase !== 'INVESTIGATION') return;
     if (room.pendingSolve || room.activeVerdict) return;
     const activeHumans = room.players.filter(
-      (p) => !p.isBot && p.connected && !p.isBotControlled
+      (p) =>
+        !p.isBot &&
+        p.connected &&
+        !p.isBotControlled &&
+        (p.role === 'forensic' || p.hasBadge)
     );
     if (activeHumans.length === 0) return;
     if (activeHumans.every((p) => p.isReady)) {
@@ -2976,10 +2993,16 @@ export class GameManager {
     });
 
     const activeHumans = room.players.filter(
-      (p) => !p.isBot && p.connected && !p.isBotControlled
+      (p) =>
+        !p.isBot &&
+        p.connected &&
+        !p.isBotControlled &&
+        (p.role === 'forensic' || p.hasBadge)
     );
     const readyCount = activeHumans.filter((p) => p.isReady).length;
-    const reviewers = room.players.filter((p) => p.role !== 'forensic');
+    const reviewers = room.players.filter(
+      (p) => p.role !== 'forensic' && p.hasBadge
+    );
     const reviewReadyCount = reviewers.filter((p) => p.isReady).length;
 
     const currentSpeakerToken = this.getCurrentSpeakerToken(room);
