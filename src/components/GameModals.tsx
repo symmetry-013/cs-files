@@ -1237,29 +1237,60 @@ export function GameOverModal({
             </div>
           </div>
 
-          {/* Post-Game AI Bot Reactions */}
-          {summary.postGameReactions && summary.postGameReactions.length > 0 && (
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
-                <MessageSquareQuote className="w-4 h-4" />
-                เสียงสะท้อนหลังปิดคดีจากบอท AI
+          {/* Post-Game AI Bot Reactions (All Bots Debrief After Role Reveal) */}
+          {(summary.postGameReactionsStatus === 'loading' ||
+            (summary.postGameReactions &&
+              summary.postGameReactions.length > 0)) && (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+                  <MessageSquareQuote className="w-4 h-4" />
+                  ความในใจและเสียงบ่นหลังรู้บทบาททุกคน (AI Debrief)
+                </div>
+                {summary.postGameReactions.length > 0 && (
+                  <span className="text-[11px] font-mono-num text-slate-400">
+                    {summary.postGameReactions.length} ความเห็น
+                  </span>
+                )}
               </div>
-              <div className="space-y-2">
-                {summary.postGameReactions.map((rx) => (
-                  <div
-                    key={rx.token}
-                    className="p-3 rounded-lg bg-[#151C2B] border border-white/10 text-xs sm:text-sm"
-                  >
-                    <span className="font-bold text-amber-300">
-                      {rx.nickname}
-                    </span>{' '}
-                    <span className="text-slate-400 text-xs">
-                      ({ROLE_METADATA[rx.role].nameTh}):
-                    </span>{' '}
-                    <span className="text-slate-100">"{rx.text}"</span>
-                  </div>
-                ))}
-              </div>
+
+              {summary.postGameReactionsStatus === 'loading' &&
+              summary.postGameReactions.length === 0 ? (
+                <div className="p-3.5 rounded-lg bg-[#151C2B] border border-sky-500/20 text-xs text-slate-300">
+                  บอท AI กำลังอ่านเฉลยบทบาทของทุกคนและพิมพ์ความในใจหลังจบเกม...
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {summary.postGameReactions.map((rx) => (
+                    <div
+                      key={rx.token}
+                      className="p-3.5 rounded-lg bg-[#151C2B] border border-white/10 flex items-start gap-3"
+                    >
+                      <div className="shrink-0 mt-0.5">
+                        <RoleArtBadge role={rx.role} size="sm" />
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                          <span className="font-bold text-amber-300">
+                            {rx.nickname}
+                          </span>
+                          <span className="text-sky-300/90 font-medium">
+                            {ROLE_METADATA[rx.role].nameTh}
+                          </span>
+                          {rx.personalityLabel && (
+                            <span className="text-slate-500 text-[11px]">
+                              · {rx.personalityLabel}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs sm:text-sm text-slate-100 leading-relaxed">
+                          “{rx.text}”
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
